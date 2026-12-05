@@ -9,7 +9,8 @@ const rolePermissions = [
     { role: 'blog-manager', permissions: [
         'blog:createOrUpdateBlog',
         'blog:blogForEdit',
-        'blog:blogTitlePhotoUploadUrl'
+        'blog:blogTitlePhotoUploadUrl',
+        'blog:generateBlogText'
     ] }
 ];
 await database.operation('writeItems', 'rolePermissions', rolePermissions.map(item => ({ PutRequest: { Item: item } })));

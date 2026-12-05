@@ -81,9 +81,23 @@ provider:
     - Effect: "Allow"
       Action:
         - s3:GetObject
+        - s3:HeadObject
       Resource:
         - arn:aws:s3:::${env:S3_BUCKET, 'taleofddh-blogs'}/*
         - arn:aws:s3:::${env:S3_MEDIA_BUCKET, 'taleofddh-media'}/*
+    - Effect: "Allow"
+      Action:
+        - s3:ListBucket
+      Resource: arn:aws:s3:::${env:S3_DOCUMENT_BUCKET, 'taleofddh-documents'}
+    - Effect: "Allow"
+      Action:
+        - s3:GetObject
+      Resource: arn:aws:s3:::${env:S3_DOCUMENT_BUCKET, 'taleofddh-documents'}/Travel/*
+    # startBlogText publishes draft requests to the shared genai topic (created by hand, not in this stack).
+    - Effect: "Allow"
+      Action:
+        - sns:Publish
+      Resource: ${self:custom.blogText.genaiTopicArn}
     # Blog markdown documents
     - Effect: "Allow"
       Action:
@@ -265,6 +279,30 @@ functions:
       AMPLIFY_WEBHOOK_URL: ${self:custom.amplifyWebhookSecret}
       CONTENT_DENY_LIST: ${self:custom.blogText.denyListSecret}
   
+  findBlogsForEdit:
+    handler: handler.findBlogsForEdit
+    events:
+      - http:
+          path: blogsForEdit
+          method: get
+          cors:
+            origin: '*'
+            headers:
+              - Content-Type
+              - X-Amz-Date
+              - Authorization
+              - X-Api-Key
+              - X-Amz-Security-Token
+              - X-Amz-User-Agent
+              - X-Correlation-ID
+          authorizer:
+            name: cognitoUserPoolAuthorizer
+            type: COGNITO_USER_POOLS
+            arn: ${self:custom.userPoolArns.${self:custom.stage}}
+            identitySource: method.request.header.Authorization
+    environment:
+      TABLE_NAME: "blog"
+
   blogForEdit:
     handler: handler.blogForEdit
     events:
@@ -340,10 +378,220 @@ functions:
             type: COGNITO_USER_POOLS
             arn: ${self:custom.userPoolArns.${self:custom.stage}}
             identitySource: method.request.header.Authorization
+  listBlogItineraryCountries:
+    handler: handler.listBlogItineraryCountries
+    events:
+      - http:
+          path: blogItineraryCountries
+          method: get
+          cors:
+            origin: '*'
+            headers:
+              - Content-Type
+              - X-Amz-Date
+              - Authorization
+              - X-Api-Key
+              - X-Amz-Security-Token
+              - X-Amz-User-Agent
+              - X-Correlation-ID
+          authorizer:
+            name: cognitoUserPoolAuthorizer
+            type: COGNITO_USER_POOLS
+            arn: ${self:custom.userPoolArns.${self:custom.stage}}
+            identitySource: method.request.header.Authorization
+    environment:
+      S3_DOCUMENT_BUCKET: ${env:S3_DOCUMENT_BUCKET, 'taleofddh-documents'}
+
+  listBlogItineraryFiles:
+    handler: handler.listBlogItineraryFiles
+    events:
+      - http:
+          path: blogItineraryFiles/{country}
+          method: get
+          cors:
+            origin: '*'
+            headers:
+              - Content-Type
+              - X-Amz-Date
+              - Authorization
+              - X-Api-Key
+              - X-Amz-Security-Token
+              - X-Amz-User-Agent
+              - X-Correlation-ID
+          authorizer:
+            name: cognitoUserPoolAuthorizer
+            type: COGNITO_USER_POOLS
+            arn: ${self:custom.userPoolArns.${self:custom.stage}}
+            identitySource: method.request.header.Authorization
+          request:
+            parameters:
+              paths:
+                country: true
+    environment:
+      S3_DOCUMENT_BUCKET: ${env:S3_DOCUMENT_BUCKET, 'taleofddh-documents'}
+
+  startBlogText:
+    handler: handler.startBlogText
+    timeout: 20
+    events:
+      - http:
+          path: blogText
+          method: post
+          cors:
+            origin: '*'
+            headers:
+              - Content-Type
+              - X-Amz-Date
+              - Authorization
+              - X-Api-Key
+              - X-Amz-Security-Token
+              - X-Amz-User-Agent
+              - X-Correlation-ID
+          authorizer:
+            name: cognitoUserPoolAuthorizer
+            type: COGNITO_USER_POOLS
+            arn: ${self:custom.userPoolArns.${self:custom.stage}}
+            identitySource: method.request.header.Authorization
+    environment:
+      TABLE_NAME: "blog"
+      GENAI_TOPIC_ARN: ${self:custom.blogText.genaiTopicArn}
+      BLOG_TEXT_DAILY_LIMIT: ${self:custom.blogText.dailyLimit}
+      S3_DOCUMENT_BUCKET: ${env:S3_DOCUMENT_BUCKET, 'taleofddh-documents'}
+
+  findBlogTextDraft:
+    handler: handler.findBlogTextDraft
+    events:
+      - http:
+          path: blogText/{category}/{name}
+          method: get
+          cors:
+            origin: '*'
+            headers:
+              - Content-Type
+              - X-Amz-Date
+              - Authorization
+              - X-Api-Key
+              - X-Amz-Security-Token
+              - X-Amz-User-Agent
+              - X-Correlation-ID
+          authorizer:
+            name: cognitoUserPoolAuthorizer
+            type: COGNITO_USER_POOLS
+            arn: ${self:custom.userPoolArns.${self:custom.stage}}
+            identitySource: method.request.header.Authorization
+          request:
+            parameters:
+              paths:
+                category: true
+                name: true
+    environment:
+      TABLE_NAME: "blog"
+
+  # Blog text worker: subscribed to the shared genai topic, only for BLOG_TEXT messages.
+  # Uses its own least-privilege role (BlogTextWorkerRole under resources: below).
+  generateBlogText:
+    handler: handler.generateBlogText
+    role: BlogTextWorkerRole
+    timeout: 300
+    memorySize: 2048
+    # SNS invokes asynchronously: no retries, so a failed run never pays for a second model call.
+    maximumRetryAttempts: 0
+    # At most 1 blog draft runs at once. Throttled events are kept and retried by Lambda for up to 6 hours.
+    reservedConcurrency: 1
+    events:
+      - sns:
+          arn: ${self:custom.blogText.genaiTopicArn}
+          topicName: ${self:custom.blogText.genaiTopic}
+          filterPolicyScope: MessageBody
+          filterPolicy:
+            template:
+              - BLOG_TEXT
+    environment:
+      TABLE_NAME: "blog"
+      BEDROCK_MODEL_ID: ${self:custom.blogText.modelId}
+      DENY_LIST_SECRET: ${self:custom.blogText.denyListSecret}
+      S3_DOCUMENT_BUCKET: ${env:S3_DOCUMENT_BUCKET, 'taleofddh-documents'}
+      MAX_PHOTOS: '20'
+      MAX_PHOTOS_PER_ALBUM: '8'
+      IMAGE_LONG_EDGE: '1024'
+      MAX_INPUT_TOKENS: '60000'
+      MAX_OUTPUT_TOKENS: '4000'
+
 # you can add CloudFormation resource templates here
 resources:
   # API Gateway Errors
   - ${file(resources/api-gateway-errors.yml)}
+  # Blog text worker role
+  - Resources:
+      # The worker can read the itinerary, list and read gallery photos, read the blog, write the draft,
+      # call one model, read the deny list secret and write its logs. It has no access to public/ and cannot
+      # write the blog table or the bucket. It does not use the service's shared role. The draft table
+      # (<stage>.taleofddh.blog.blogDraft) is created by hand and is not in this stack.
+      BlogTextWorkerRole:
+        Type: AWS::IAM::Role
+        Properties:
+          RoleName: ${self:service}-${self:provider.stage}-blog-text-worker
+          AssumeRolePolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Principal:
+                  Service: lambda.amazonaws.com
+                Action: sts:AssumeRole
+          Policies:
+            - PolicyName: blog-text-worker
+              PolicyDocument:
+                Version: '2012-10-17'
+                Statement:
+                  - Sid: ReadItinerary
+                    Effect: Allow
+                    Action:
+                      - s3:GetObject
+                      - s3:ListBucket
+                    Resource:
+                      - arn:aws:s3:::${self:custom.blogText.documentsBucket}
+                      - arn:aws:s3:::${self:custom.blogText.documentsBucket}/Travel/*
+                  - Sid: ListAlbumFolders
+                    Effect: Allow
+                    Action: s3:ListBucket
+                    Resource: arn:aws:s3:::${self:custom.blogText.mediaBucket}
+                    Condition:
+                      StringLike:
+                        s3:prefix:
+                          - protected/images/gallery/*
+                  - Sid: ReadAlbumPhotos
+                    Effect: Allow
+                    Action: s3:GetObject
+                    Resource: arn:aws:s3:::${self:custom.blogText.mediaBucket}/protected/images/gallery/*
+                  - Sid: ReadBlog
+                    Effect: Allow
+                    Action: dynamodb:GetItem
+                    Resource: arn:aws:dynamodb:${aws:region}:${aws:accountId}:table/${self:custom.blogText.blogTable}
+                  - Sid: WriteDraft
+                    Effect: Allow
+                    Action: dynamodb:UpdateItem
+                    Resource: arn:aws:dynamodb:${aws:region}:${aws:accountId}:table/${self:custom.blogText.draftTable}
+                  - Sid: InvokeModel
+                    Effect: Allow
+                    Action: bedrock:InvokeModel
+                    Resource:
+                      - arn:aws:bedrock:${aws:region}:${aws:accountId}:inference-profile/${self:custom.blogText.modelId}
+                      - arn:aws:bedrock:*::foundation-model/${self:custom.blogText.foundationModelId}
+                  - Sid: ReadDenyList
+                    Effect: Allow
+                    Action: secretsmanager:GetSecretValue
+                    Resource: arn:aws:secretsmanager:${aws:region}:${aws:accountId}:secret:${self:custom.blogText.denyListSecret}-*
+                  - Sid: DecryptKey
+                    Effect: Allow
+                    Action:
+                      - kms:Decrypt
+                    Resource: arn:aws:kms:${aws:region}:${aws:accountId}:key/0cde1d72-ed2a-4145-958f-efd1eb26c18d
+                  - Sid: Logs
+                    Effect: Allow
+                    Action:
+                      - logs:CreateLogStream
+                      - logs:PutLogEvents
+                    Resource: arn:aws:logs:${aws:region}:${aws:accountId}:log-group:/aws/lambda/${self:service}-${self:provider.stage}-generateBlogText:*
 #  Resources:
 #    NewResource:
 #      Type: AWS::S3::Bucket
@@ -369,6 +617,8 @@ custom:
   # Blog text generation (see the Blog Text Generation section of the root README). Everything has a default,
   # so a plain deploy works. The deny list secret and the SNS topic are shared with the gallery service.
   blogText:
+    mediaBucket: ${env:S3_MEDIA_BUCKET, 'taleofddh-media'}
+    documentsBucket: ${env:S3_DOCUMENT_BUCKET, 'taleofddh-documents'}
     # One Secrets Manager secret with the names that must never appear in public text, per stage:
     # {"dev": ["..."], "prod": ["..."]} (same pattern as AMPLIFY_WEBHOOK_URL). Shared with gallery (was ALBUM_TEXT_DENY_LIST).
     denyListSecret: ${env:CONTENT_DENY_LIST, 'CONTENT_DENY_LIST'}
